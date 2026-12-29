@@ -25,3 +25,15 @@
 1. **我让 agent 做了什么**：按 AC-4.x 写研究记录（创建/归属/去重/上限/冻结）+ ResearchRecord 实体。
 2. **它错在哪**：一开始 A 区 AC-4.3 没写"同项目集无序比较"，我追问 [1,2] 和 [2,1] 算不算重复后，它才补进 Then。
 3. **我怎么发现的**：审 `docs/iter-06/gate.md` 的 AC-4.3 时发现没写"无序"，确认后它才在 Then 补上"无序比较"，`src/app.ts` 的 `dedupKey` 里才排序再哈希。
+
+## 第 7 轮 · 姓名：邱鹏龙
+
+1. **我让 agent 做了什么**：按 AC-6.1 补错误契约回归——畸形 JSON 和非法 `evidenceStatus` 枚举都返回统一错误体 400、不露堆栈，并做变异验证。
+2. **它错在哪**：一开始把所有异常都兜底成 500，连 Fastify 自己抛的畸形 JSON 400 也被吞成了 500；补枚举校验时又差点顺手把 `status` 也做成枚举，其实 `status` 该由状态机管。
+3. **我怎么发现的**：跑 `tests/errors.test.ts` 看到 `expected 500 to be 400`，回去翻 `src/app.ts` 的 `setErrorHandler`；变异 1 把枚举校验改成 `if (false)` 后 AC-6.1 变红，才确认校验真的在起作用。（证据：`docs/iter-07/evidence.md`）
+
+## 第 7 轮 · 姓名：毛崇涵
+
+1. **我让 agent 做了什么**：按 AC-6.2 新增 `GET /api/admin/projects`（requireAdmin 守卫、返回全部状态、按 id 升序、不分页、忽略未知查询参数），写 `tests/admin-list.test.ts`。
+2. **它错在哪**：我原以为管理员列表直接复用 `GET /api/projects` 加个身份判断就行，它却新开了一个 `/api/admin/projects` 端点——PRD 只写"管理员见全部"，没规定端点路径，是它自己定的设计决定。
+3. **我怎么发现的**：审 `docs/iter-07/gate.md` 的 A1 时看到端点路径是它自己定的设计决定；做变异 2 去掉 `requireAdmin` 守卫后，AC-6.2 有 3 条变红（学生/未登录也能拿到列表），才确认守卫是必须的。（证据：`docs/iter-07/evidence.md` 变异 2）
