@@ -13,3 +13,15 @@
 3. **我怎么发现的**：再看 `docs/iter-05/gate.md` 的 A1 时，发现示例那句和 A 区对不上。
 
 **签字代跑说明**：第 5 轮我让 agent 代跑 `node tools/approve.mjs 5 --by 毛崇涵` 修正签字人名（原签字是"学生"）；B 区（B1/B2 逐条批注）是我自己审的。
+
+## 第 6 轮 · 姓名：邱鹏龙
+
+1. **我让 agent 做了什么**：按 AC-5.x 写碰撞引擎——4 条规则 + seed 轮换 + exclude 去重 + GET /api/collisions。
+2. **它错在哪**：把"换一批"实现成"一次返回全部剩余（minus exclude）"，我原以为每次只返回一个批次、靠分页翻页。
+3. **我怎么发现的**：看 `src/domain/collision.ts:141` 的 `collide`，发现没有分页参数，是"priority 排序 → seed 循环轮换 → exclude 过滤"，跟我预期的"每页 N 条"不一样。
+
+## 第 6 轮 · 姓名：毛崇涵
+
+1. **我让 agent 做了什么**：按 AC-4.x 写研究记录（创建/归属/去重/上限/冻结）+ ResearchRecord 实体。
+2. **它错在哪**：一开始 A 区 AC-4.3 没写"同项目集无序比较"，我追问 [1,2] 和 [2,1] 算不算重复后，它才补进 Then。
+3. **我怎么发现的**：审 `docs/iter-06/gate.md` 的 AC-4.3 时发现没写"无序"，确认后它才在 Then 补上"无序比较"，`src/app.ts` 的 `dedupKey` 里才排序再哈希。
