@@ -1,11 +1,13 @@
 import Fastify from 'fastify';
 import type { FastifyRequest, FastifyReply } from 'fastify';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, createHash } from 'node:crypto';
 import { createDataSource } from './infra/data-source';
 import { seedProjects, seedUsers } from './seed';
 import { Project } from './entities/Project';
 import { User } from './entities/User';
+import { ResearchRecord } from './entities/ResearchRecord';
 import { computeGaps } from './domain/gaps';
+import { collide, renderRule } from './domain/collision';
 import { verifyPassword } from './infra/password';
 
 type Req = { headers: { cookie?: string } };
@@ -21,6 +23,7 @@ export async function createApp(database = ':memory:') {
   await seedUsers(ds);
   const repo = ds.getRepository(Project);
   const userRepo = ds.getRepository(User);
+  const recordRepo = ds.getRepository(ResearchRecord);
 
   // sessionId -> userId（内存会话，重启失效；本地演示可接受）
   const sessions = new Map<string, number>();
@@ -302,6 +305,177 @@ export async function createApp(database = ':memory:') {
       return repo.findOneBy({ id: numId });
     },
   );
+
+  // —— R4：学生研究记录（AC-4.x）+ 灵感碰撞（AC-5.x）——
+
+  /** 学生守卫：未登录 401、非 student 403。 */
+  const requireStudent = async (req: FastifyRequest, reply: FastifyReply) => {
+    const userId = currentUserId(req);
+    if (!userId) {
+      reply.code(401).send({ error: { code: 'UNAUTHORIZED', message: '未登录' } });
+      return;
+    }
+    const user = await userRepo.findOneBy({ id: userId });
+    if (!user || user.role !== 'student') {
+      reply.code(403).send({ error: { code: 'FORBIDDEN', message: '无权限' } });
+      return;
+    }
+    (req as unknown as { authUserId?: number }).authUserId = user.id;
+  };
+
+  /** 去重键：同学生 + 同项目集（无序）+ 同 question + 同 hypothesis。 */
+  function dedupKey(userId: number, relatedProjectIds: number[], question: string, hypothesis: string): string {
+    const sorted = [...relatedProjectIds].sort((x, y) => x - y);
+    return createHash('sha256').update(JSON.stringify({ userId, ids: sorted, question, hypothesis })).digest('hex');
+  }
+
+  // AC-4.1：创建研究记录（含快照）
+  app.post(
+    '/api/records',
+    { onRequest: requireStudent },
+    async (req, reply) => {
+      const authUserId = (req as unknown as { authUserId?: number }).authUserId;
+      if (authUserId === undefined) return;
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const question = typeof body.question === 'string' ? body.question.trim() : '';
+      const hypothesis = typeof body.hypothesis === 'string' ? body.hypothesis.trim() : '';
+      const basis = typeof body.basis === 'string' && body.basis.trim() ? body.basis.trim() : null;
+      const validationPlan = typeof body.validationPlan === 'string' && body.validationPlan.trim() ? body.validationPlan.trim() : null;
+      const collisionRuleId = typeof body.collisionRuleId === 'string' && body.collisionRuleId.trim() ? body.collisionRuleId.trim() : null;
+      const relatedProjectIds = Array.isArray(body.relatedProjectIds)
+        ? (body.relatedProjectIds as unknown[]).filter((x): x is number => typeof x === 'number' && Number.isInteger(x))
+        : [];
+
+      if (!question || !hypothesis) {
+        return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'question/hypothesis 必填' } });
+      }
+      if (relatedProjectIds.length === 0 || relatedProjectIds.length > 2) {
+        return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'relatedProjectIds 必须为 1–2 个' } });
+      }
+
+      const projects: Project[] = [];
+      for (const pid of relatedProjectIds) {
+        const p = await repo.findOneBy({ id: pid });
+        if (!p || p.status !== 'published') {
+          return reply.code(404).send({ error: { code: 'NOT_FOUND', message: '引用的项目不存在或未发布' } });
+        }
+        projects.push(p);
+      }
+
+      const key = dedupKey(authUserId, relatedProjectIds, question, hypothesis);
+      if (await recordRepo.findOneBy({ dedupKey: key })) {
+        return reply.code(409).send({ error: { code: 'DUPLICATE_RECORD', message: '重复提交' } });
+      }
+      const count = await recordRepo.countBy({ userId: authUserId });
+      if (count >= 200) {
+        return reply.code(409).send({ error: { code: 'RECORD_LIMIT_EXCEEDED', message: '记录数已达上限 200' } });
+      }
+
+      let collisionSnapshot: unknown = null;
+      if (collisionRuleId && relatedProjectIds.length === 2) {
+        const prompt = renderRule(collisionRuleId, projects[0], projects[1]);
+        if (prompt) {
+          collisionSnapshot = {
+            ...prompt,
+            projectVersions: { [projects[0].id]: projects[0].version, [projects[1].id]: projects[1].version },
+          };
+        }
+      }
+
+      const record = recordRepo.create({
+        userId: authUserId,
+        relatedProjectIds,
+        question,
+        hypothesis,
+        basis,
+        validationPlan,
+        collisionRuleId,
+        collisionSnapshot,
+        dedupKey: key,
+      });
+      try {
+        const saved = await recordRepo.save(record);
+        return reply.code(201).send(saved);
+      } catch {
+        return reply.code(409).send({ error: { code: 'DUPLICATE_RECORD', message: '重复提交' } });
+      }
+    },
+  );
+
+  // AC-4.2：列自己的记录
+  app.get('/api/records', { onRequest: requireStudent }, async (req) => {
+    const authUserId = (req as unknown as { authUserId?: number }).authUserId;
+    if (authUserId === undefined) return [];
+    return recordRepo.find({ where: { userId: authUserId }, order: { id: 'ASC' } });
+  });
+
+  // AC-4.2：看自己的记录；他人 403
+  app.get('/api/records/:id', { onRequest: requireStudent }, async (req, reply) => {
+    const authUserId = (req as unknown as { authUserId?: number }).authUserId;
+    if (authUserId === undefined) return;
+    const { id } = req.params as { id: string };
+    const numId = Number(id);
+    if (!Number.isInteger(numId)) return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'id 必须是整数' } });
+    const record = await recordRepo.findOneBy({ id: numId });
+    if (!record) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: '记录不存在' } });
+    if (record.userId !== authUserId) return reply.code(403).send({ error: { code: 'FORBIDDEN', message: '无权限' } });
+    return record;
+  });
+
+  // AC-4.2 + AC-4.3：改自己的记录（只改四字段；归档冻结）
+  app.patch('/api/records/:id', { onRequest: requireStudent }, async (req, reply) => {
+    const authUserId = (req as unknown as { authUserId?: number }).authUserId;
+    if (authUserId === undefined) return;
+    const { id } = req.params as { id: string };
+    const numId = Number(id);
+    if (!Number.isInteger(numId)) return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'id 必须是整数' } });
+    const record = await recordRepo.findOneBy({ id: numId });
+    if (!record) return reply.code(404).send({ error: { code: 'NOT_FOUND', message: '记录不存在' } });
+    if (record.userId !== authUserId) return reply.code(403).send({ error: { code: 'FORBIDDEN', message: '无权限' } });
+
+    for (const pid of record.relatedProjectIds) {
+      const p = await repo.findOneBy({ id: pid });
+      if (p && p.status === 'archived') {
+        return reply.code(409).send({ error: { code: 'RECORD_FROZEN_BY_ARCHIVED_PROJECT', message: '引用的项目已归档，记录冻结' } });
+      }
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const disallowed = ['relatedProjectIds', 'collisionRuleId', 'collisionSnapshot', 'userId', 'id', 'dedupKey', 'createdAt', 'updatedAt'];
+    for (const k of disallowed) {
+      if (k in body) {
+        return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: `不允许修改 ${k}` } });
+      }
+    }
+    if (typeof body.question === 'string') record.question = body.question.trim();
+    if (typeof body.hypothesis === 'string') record.hypothesis = body.hypothesis.trim();
+    if ('basis' in body) record.basis = typeof body.basis === 'string' && body.basis.trim() ? body.basis.trim() : null;
+    if ('validationPlan' in body) record.validationPlan = typeof body.validationPlan === 'string' && body.validationPlan.trim() ? body.validationPlan.trim() : null;
+
+    return recordRepo.save(record);
+  });
+
+  // AC-5.x：灵感碰撞（只读，不写库）
+  app.get('/api/collisions', async (req, reply) => {
+    const { a, b, seed, exclude } = req.query as { a?: string; b?: string; seed?: string; exclude?: string };
+    const idA = Number(a);
+    const idB = Number(b);
+    if (!Number.isInteger(idA) || !Number.isInteger(idB)) {
+      return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'a/b 必须是整数' } });
+    }
+    if (idA === idB) {
+      return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'a 与 b 必须不同' } });
+    }
+    const projA = await repo.findOneBy({ id: idA });
+    const projB = await repo.findOneBy({ id: idB });
+    if (!projA || projA.status !== 'published' || !projB || projB.status !== 'published') {
+      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: '项目不存在或未发布' } });
+    }
+    const seedNum = seed !== undefined && seed !== '' && Number.isInteger(Number(seed)) ? Number(seed) : 0;
+    const excludeList = exclude ? exclude.split(',').map((s) => s.trim()).filter(Boolean) : [];
+    return collide(projA, projB, seedNum, excludeList);
+  });
 
   // AC-6.1：未知路由 → 404 统一 JSON 错误体（不是 HTML）
   app.setNotFoundHandler((_req, reply) => {

@@ -41,4 +41,18 @@ export class Project {
   /** 建档管理员 id（AC-3.1）；R1 种子项目为 null */
   @Column('integer', { nullable: true })
   createdBy!: number | null;
+
+  // —— R4：碰撞引擎必需四字段（可为空，缺了依赖它的规则不触发）——
+
+  @Column('varchar', { length: 2000, nullable: true })
+  problem!: string | null;
+
+  @Column('varchar', { length: 2000, nullable: true })
+  solution!: string | null;
+
+  @Column('varchar', { length: 2000, nullable: true })
+  scenario!: string | null;
+
+  @Column('varchar', { length: 2000, nullable: true })
+  opportunity!: string | null;
 }
