@@ -12,6 +12,9 @@ import { verifyPassword } from './infra/password';
 
 type Req = { headers: { cookie?: string } };
 
+/** evidenceStatus 三值枚举（AC-6.1 非法枚举 → 400）。 */
+const EVIDENCE_STATUSES = ['sourced', 'described', 'assumption'];
+
 /**
  * Web 形态入口：初始化 DataSource + 种子 + 注册路由。
  * R1（只读档案 + 错误契约）+ R2（登录/登出/me + 角色守卫 + 管理员建档）已实现。
@@ -136,6 +139,9 @@ export async function createApp(database = ':memory:') {
           .code(400)
           .send({ error: { code: 'BAD_REQUEST', message: 'title/summary/evidenceStatus 必填' } });
       }
+      if (!EVIDENCE_STATUSES.includes(evidenceStatus)) {
+        return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'evidenceStatus 非法枚举' } });
+      }
       if (sources.length > 10) {
         return reply
           .code(400)
@@ -229,6 +235,9 @@ export async function createApp(database = ':memory:') {
       const { title, summary, evidenceStatus, domain, sources, nextStep, version } = parseEditBody(body);
       if (!title || !summary || !evidenceStatus) {
         return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'title/summary/evidenceStatus 必填' } });
+      }
+      if (!EVIDENCE_STATUSES.includes(evidenceStatus)) {
+        return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'evidenceStatus 非法枚举' } });
       }
       if (version === null) {
         return reply.code(400).send({ error: { code: 'BAD_REQUEST', message: 'version 必填（乐观锁）' } });
@@ -477,14 +486,28 @@ export async function createApp(database = ':memory:') {
     return collide(projA, projB, seedNum, excludeList);
   });
 
+  // AC-6.2：管理员全量列表（见全部状态，不分页、忽略未知参数）
+  app.get('/api/admin/projects', { onRequest: requireAdmin }, async (req) => {
+    const authUserId = (req as unknown as { authUserId?: number }).authUserId;
+    if (authUserId === undefined) return [];
+    return repo.find({ order: { id: 'ASC' } });
+  });
+
   // AC-6.1：未知路由 → 404 统一 JSON 错误体（不是 HTML）
   app.setNotFoundHandler((_req, reply) => {
     reply.code(404).send({ error: { code: 'NOT_FOUND', message: '路由不存在' } });
   });
 
-  // AC-6.1：兜底错误 → 统一 JSON 错误体，不返回堆栈
-  app.setErrorHandler((_err, _req, reply) => {
-    reply.code(500).send({ error: { code: 'INTERNAL', message: '服务器内部错误' } });
+  // AC-6.1：兜底错误 → 统一 JSON 错误体，不返回堆栈；4xx 解析错误（如畸形 JSON）按原状态码返回
+  app.setErrorHandler((err, _req, reply) => {
+    const sc = (err as { statusCode?: number }).statusCode;
+    const status = typeof sc === 'number' && sc >= 400 && sc < 500 ? sc : 500;
+    return reply.code(status).send({
+      error: {
+        code: status === 400 ? 'BAD_REQUEST' : 'INTERNAL',
+        message: status === 400 ? '请求体格式错误' : '服务器内部错误',
+      },
+    });
   });
 
   app.addHook('onClose', async () => {
